@@ -10,7 +10,7 @@ Gem::Specification.new do |spec|
   spec.summary = "Zero-dependency error tracking SDK for Ruby, Rails, Rack and Sidekiq (RealUptime Errors)."
   spec.description = "Captures exceptions with scrub-by-default PII handling, bounded buffering with honest drop " \
                      "counters, and framework integrations for Rails, Rack and Sidekiq. Standard library only."
-  spec.homepage = "https://realuptime.io/error-tracking"
+  spec.homepage = "https://realuptime.io/errors"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 2.6"
   spec.metadata = {
