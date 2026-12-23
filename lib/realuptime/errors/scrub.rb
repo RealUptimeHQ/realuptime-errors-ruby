@@ -47,9 +47,31 @@ module Realuptime
         pw pwd passphrase sig signature sid otp
       ].freeze
 
-      # name=value pairs (REA-1260): the value is scrubbed when the name hits
-      # KEY_DENYLIST. The value class spells out JavaScript's \s.
-      KEY_VALUE_RE = /([A-Za-z0-9_.\[\]-]{1,64})=([^&#;,"'<>\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]+)/.freeze
+      # The named-value rule: see scrubNamed in errors-js/scrub.ts, whose steps
+      # and order this follows. It works on bytes, so positions stay cheap on
+      # text that is not ASCII; UNICODE_SPACE_RE is JavaScript's \s in UTF-8.
+      WEAK_NAMES = %w[auth session sig signature sid].freeze
+      ERROR_TAILS = %w[error errors exception].freeze
+      MESSAGE_TAILS = %w[
+        error errors exception exceptions warning failure failures failed expired invalid
+        missing required rejected denied revoked mismatch malformed unauthorized unsupported unknown disabled found
+      ].freeze
+      PROSE_WORDS = %w[
+        null none nil undefined true false nan string number boolean bool str int bytes any object
+        expired invalid missing required empty blank malformed revoked rejected denied failed incorrect wrong
+        mismatch unexpected unauthorized unsupported unknown disabled optional not no is are was has have must
+        should cannot can could may the a an
+      ].freeze
+      SCHEMES = %w[bearer basic negotiate ntlm token apikey jwt dpop].freeze
+      PARAM_SCHEMES = %w[digest hawk oauth signature aws4-hmac-sha256].freeze
+      PAIR_HEAD_RE = /([A-Za-z0-9_.\[\]-]{1,64})(?![A-Za-z0-9_.\[\]-])(\\{0,7}["'`])?([ \t]{0,32})(=>|:=|={1,3}|:)([ \t]{0,32})/n.freeze
+      QUOTE_OPEN_RE = /\G(?:[bBuUrRfFnN]|[bB][rR]|[rR][bB]|(\\{1,7}))?["'`]/n.freeze
+      SCHEME_RE = /\G([A-Za-z0-9-]{1,20})[ \t]{1,32}/n.freeze
+      PORT_RE = /\G[0-9]{1,5}(?:[^A-Za-z0-9]|\z)/n.freeze
+      PROSE_RE = /\G([A-Za-z0-9_]{1,16})[.!?:)\]}]{0,8}(?=[\x00- \\&#;,"'<>]|\z)/n.freeze
+      WEAK_RE = /\G[!$%()*+\-.\/0-9:=?@A-Z\[\\\]^_`a-z{|}~\x7f]{0,64}/n.freeze
+      LINE_RE = /\G[^\r\n]*/n.freeze
+      UNICODE_SPACE_RE = /\G(?:\xC2\xA0|\xE1\x9A\x80|\xE2\x80[\x80-\x8A\xA8\xA9\xAF]|\xE2\x81\x9F|\xE3\x80\x80|\xEF\xBB\xBF)/n.freeze
 
       module_function
 
@@ -59,7 +81,10 @@ module Realuptime
       end
 
       def key_denylisted?(key)
-        segments = key_segments(key)
+        segments_denylisted?(key_segments(key))
+      end
+
+      def segments_denylisted?(segments)
         segments.each_index do |i|
           joined = +""
           (i...segments.length).each do |j|
@@ -97,10 +122,243 @@ module Realuptime
         end
         out = out.gsub(HEX_RE, SCRUBBED)
         out = out.gsub(BASE64_RE, SCRUBBED)
-        out.gsub(KEY_VALUE_RE) do |pair|
-          key = Regexp.last_match(1)
-          key_denylisted?(key) ? "#{key}=#{SCRUBBED}" : pair
+        scrub_named(out)
+      end
+
+      def scrub_named(text)
+        s = text.b
+        out = "".b
+        last = 0
+        pos = 0
+        while (m = PAIR_HEAD_RE.match(s, pos))
+          pos = m.end(4)
+          span = named_value(s, m, last)
+          next if span.nil?
+
+          from, to, pos = span
+          next unless to > from
+
+          out << s.byteslice(last, from - last) << SCRUBBED
+          last = to
         end
+        return text if last.zero?
+
+        (out << s.byteslice(last, s.bytesize - last)).force_encoding(text.encoding)
+      end
+
+      # The value to replace and where to go on, or nil when it is no pair.
+      def named_value(s, m, last)
+        start = m.begin(1)
+        value = m.end(0)
+        name = m[1]
+        sep = m[4]
+        colon = sep == ":"
+        segments = key_segments(name)
+        if [%w[key], %w[id]].include?(segments)
+          # "API key: x", "Session ID: x": the word before belongs to the name.
+          from = [last, start - 17].max
+          word = s.byteslice(from, start - from)[/([A-Za-z]{1,16}) \z/n, 1]
+          segments.unshift(word.downcase) if word
+        end
+        return nil unless segments_denylisted?(segments)
+
+        if (open = QUOTE_OPEN_RE.match(s, value))
+          return nil if colon && m[2].nil? && ERROR_TAILS.include?(segments.last)
+
+          from = open.end(0)
+          to, following = quoted_end(s, from, s.bytesize, open[1].to_s.bytesize, s.getbyte(from - 1))
+          return [from, to, following]
+        end
+
+        weak = false
+        if colon
+          if m[2].nil?
+            spaced = !m[3].empty? || !m[5].empty?
+            return nil if s.getbyte(value) == 58 || (!spaced && s.byteslice(value, 2) == "//")
+
+            return nil if MESSAGE_TAILS.include?(segments.last)
+
+            weak, whole = credential_in(segments)
+            return nil if !whole && !spaced && name.match?(/[.-]/n) && PORT_RE.match?(s, value)
+          end
+        elsif sep == "=>"
+          return nil if m[2].nil? && name[0] != "[" && (start.zero? || s.getbyte(start - 1) != 58)
+        elsif !m[3].empty? || !m[5].empty?
+          return nil
+        end
+        to = bare_value_end(s, start, value, !m[2].nil?, colon || sep == "=>", weak, segments.last == "authorization")
+        to > value ? [value, to, to] : nil
+      end
+
+      # Weak: only everyday words mark this name. Last: its last segment does.
+      def credential_in(segments)
+        weak = true
+        last = false
+        segments.each_index do |i|
+          joined = +""
+          (i...segments.length).each do |j|
+            joined << segments[j]
+            next unless KEY_DENYLIST.include?(joined)
+
+            weak &&= WEAK_NAMES.include?(joined)
+            last ||= j == segments.length - 1
+          end
+        end
+        [weak, last]
+      end
+
+      def word_byte?(byte)
+        !byte.nil? && (byte.between?(48, 57) || byte.between?(65, 90) || byte.between?(97, 122) || byte == 95)
+      end
+
+      def quoted_end(s, index, size, slashes, quote)
+        run = 0
+        while index < size
+          byte = s.getbyte(index)
+          if byte == 92
+            run += 1
+            index += 1
+            next
+          end
+          if byte == quote
+            return [index - run, index - run] if run < slashes
+
+            following = index + 1 < size ? s.getbyte(index + 1) : nil
+            if run % (2 * slashes + 2) == slashes && !word_byte?(following)
+              return [index - slashes, index + 1] if slashes != 0 || following != quote
+
+              index += 1
+            end
+          end
+          run = 0
+          index += 1
+        end
+        [size, size]
+      end
+
+      def group_end(s, index)
+        depth = 0
+        run = 0
+        size = s.bytesize
+        while index < size
+          byte = s.getbyte(index)
+          case byte
+          when 92
+            run += 1
+            index += 1
+            next
+          when 40, 91, 123
+            depth += 1
+          when 41, 93, 125
+            depth -= 1
+            return index + 1 if depth.zero?
+          when 34, 39, 96
+            index = quoted_end(s, index + 1, size, run, byte)[1]
+            run = 0
+            next
+          end
+          run = 0
+          index += 1
+        end
+        size
+      end
+
+      def bare_end(s, index, trim)
+        core = index
+        size = s.bytesize
+        while index < size
+          byte = s.getbyte(index)
+          case byte
+          when 34, 35, 38, 39, 44, 59, 60, 62, 9..13, 32
+            return core
+          when 40, 91, 123
+            index = group_end(s, index)
+          when 41, 93, 125, 92
+            index += 1
+            next if trim
+          else
+            return core if byte >= 128 && UNICODE_SPACE_RE.match?(s, index)
+
+            index += 1
+          end
+          core = index
+        end
+        core
+      end
+
+      def prose_at?(s, index)
+        m = PROSE_RE.match(s, index)
+        !m.nil? && PROSE_WORDS.include?(m[1].downcase)
+      end
+
+      def weak_at?(s, index)
+        return true if s.byteslice(index, SCRUBBED.bytesize) == SCRUBBED
+
+        value = WEAK_RE.match(s, index)[0]
+        value.bytesize >= 6 && value.match?(/[0-9+=]/n) && !value.match?(PORT_RE)
+      end
+
+      # The end of an Authorization value: its line, or the quotes around it.
+      def line_end(s, start, value, quoted)
+        size = LINE_RE.match(s, value).end(0)
+        before = start.positive? && !quoted ? s.getbyte(start - 1) : nil
+        if [34, 39, 96].include?(before)
+          slashes = 0
+          slashes += 1 while slashes < 7 && start - 2 - slashes >= 0 && s.getbyte(start - 2 - slashes) == 92
+          return quoted_end(s, value, size, slashes, before)[0]
+        end
+        run = 0
+        index = value
+        while index < size
+          byte = s.getbyte(index)
+          case byte
+          when 92
+            run += 1
+            index += 1
+            next
+          when 34, 39, 96
+            at = index - run
+            opens = [32, 9, 44, 40, 61].include?(s.getbyte(at - 1)) && s.byteslice(at - 2, 2) != "=="
+            return at if at > value && !opens
+
+            index = quoted_end(s, index + 1, size, run, byte)[1]
+            run = 0
+            next
+          end
+          run = 0
+          index += 1
+        end
+        size
+      end
+
+      def token_end(s, index, colon)
+        finish = bare_end(s, index, colon)
+        return finish unless finish == index || s.getbyte(finish - 1) == 61
+
+        open = QUOTE_OPEN_RE.match(s, finish)
+        return finish if open.nil?
+
+        from = open.end(0)
+        quoted_end(s, from, s.bytesize, open[1].to_s.bytesize, s.getbyte(from - 1))[1]
+      end
+
+      def bare_value_end(s, start, index, quoted, colon, weak, authorization)
+        return index if colon && prose_at?(s, index)
+
+        m = SCHEME_RE.match(s, index)
+        scheme = m && m.end(0) < s.bytesize ? m[1].downcase : ""
+        if SCHEMES.include?(scheme) || PARAM_SCHEMES.include?(scheme)
+          at = m.end(0)
+          return index if colon && prose_at?(s, at)
+          return line_end(s, start, index, quoted) if authorization || PARAM_SCHEMES.include?(scheme)
+
+          finish = token_end(s, at, colon)
+          return finish if finish > at
+        end
+        return line_end(s, start, index, quoted) if authorization && colon
+        return index if weak && !weak_at?(s, index)
+
+        bare_end(s, index, colon)
       end
 
       # A flat string map (tags, custom context, device, frame locals): a
