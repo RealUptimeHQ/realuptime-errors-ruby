@@ -21,7 +21,14 @@ module Realuptime
     # worker when the pid changes: a thread does not survive fork, and a
     # buffer that was filling in the parent must keep flushing in the child.
     # `flush` is synchronous and is what at_exit, tests and job-finished
-    # hooks call.
+    # hooks call. One thread sends at a time, one batch per turn, so no event
+    # is sent twice side by side. A caller sends or waits only until the
+    # events that were there when it called are gone or delivery backs off, so
+    # events that other threads add meanwhile never hold it.
+    #
+    # A batch that is too large (413, or over MAX_BATCH_BYTES before it is
+    # sent) is halved until it fits. An event that is too large on its own is
+    # dropped and counted, so the events behind it still arrive.
     class Transport
       attr_reader :endpoint
 
@@ -33,8 +40,16 @@ module Realuptime
         @background = background
         @lock = Mutex.new
         @wake = ConditionVariable.new
+        @turn = ConditionVariable.new
+        @sender = nil
+        @sender_pid = Process.pid
+        @enqueued = 0
+        @nested_target = 0
         @events = []
         @dropped_since_report = 0
+        @in_flight = 0
+        @evicted_in_flight = 0
+        @batch_size = MAX_EVENTS_PER_BATCH
         @backoff_s = 0.0
         @next_attempt_at = 0.0
         @paused_until = 0.0
@@ -59,28 +74,32 @@ module Realuptime
       end
 
       def enqueue(event)
+        target = nil
         @lock.synchronize do
           return if @disabled
 
           if @events.length >= BUFFER_MAX
             @events.shift
-            @dropped_since_report += 1
+            if @evicted_in_flight < @in_flight
+              @evicted_in_flight += 1
+            else
+              @dropped_since_report += 1
+            end
           end
           @events << event
+          target = (@enqueued += 1)
         end
         if @background
           ensure_worker
           @lock.synchronize { @wake.signal }
         else
-          flush
+          send_until(target)
         end
       end
 
       # Sends what is due, synchronously on the calling thread. Never raises.
       def flush
-        deliver
-      rescue StandardError => e
-        log_once("internal", "delivery failed internally: #{e.class}: #{e.message}")
+        send_until(@enqueued)
       end
 
       # Stops the worker thread (test seam / at_exit).
@@ -95,6 +114,74 @@ module Realuptime
       end
 
       private
+
+      # Returns once the first `target` events ever enqueued are gone, or
+      # nothing is due.
+      def send_until(target)
+        return if nested?(target)
+
+        going = true
+        while going
+          begin
+            return unless take_turn(target)
+
+            going = send_batch
+          ensure
+            target = [target, end_turn].max
+          end
+        end
+      rescue StandardError => e
+        log_once("internal", "delivery failed internally: #{e.class}: #{e.message}")
+      end
+
+      # Called from the log callback inside this thread's own turn, which
+      # sends the event after this batch.
+      def nested?(target)
+        @lock.synchronize do
+          if @sender_pid != Process.pid
+            # The thread that was sending does not exist after a fork.
+            @turn = ConditionVariable.new
+            @sender = nil
+            @sender_pid = Process.pid
+          end
+          return false unless @sender == Thread.current
+
+          @nested_target = target
+          true
+        end
+      end
+
+      def take_turn(target)
+        @lock.synchronize do
+          @turn.wait(@lock) while @sender && pending?(target)
+          return false unless pending?(target)
+
+          @sender = Thread.current
+          true
+        end
+      end
+
+      def end_turn
+        @lock.synchronize do
+          return 0 unless @sender == Thread.current
+
+          settle
+          nested = @nested_target
+          @nested_target = 0
+          @sender = nil
+          @turn.broadcast
+          nested
+        end
+      end
+
+      def pending?(target)
+        @enqueued - @events.length < target && due?
+      end
+
+      def due?
+        now = @now.call
+        !@disabled && !@events.empty? && now >= @next_attempt_at && now >= @paused_until
+      end
 
       def http_post(url, body)
         uri = URI.parse(url)
@@ -152,82 +239,123 @@ module Realuptime
         end
       end
 
-      def deliver
-        loop do
-          events = nil
-          dropped_client = 0
-          @lock.synchronize do
-            now = @now.call
-            return if @disabled || @events.empty? || now < @next_attempt_at || now < @paused_until
+      # Counts what was evicted from a batch that did not arrive. Call with
+      # @lock held.
+      def settle
+        @dropped_since_report += @evicted_in_flight
+        @in_flight = 0
+        @evicted_in_flight = 0
+      end
 
-            events = @events[0, MAX_EVENTS_PER_BATCH]
-            dropped_client = @dropped_since_report
-            @dropped_since_report = 0
-          end
-          batch = { "sdk" => "#{SDK_NAME}/#{SDK_VERSION}", "droppedClient" => dropped_client, "events" => events }
-          begin
-            status, raw = @opener.call(@endpoint, JSON.generate(batch))
-          rescue StandardError
-            @lock.synchronize { @dropped_since_report += dropped_client }
-            back_off("network", "cannot reach the ingest endpoint; buffering and retrying")
+      # Removes the sent events. Call with @lock held.
+      def commit(count)
+        @events.shift([count - @evicted_in_flight, 0].max)
+        @in_flight = 0
+        @evicted_in_flight = 0
+      end
+
+      def shrink_or_drop(count, dropped_client)
+        @lock.synchronize do
+          @dropped_since_report += dropped_client
+          if count > 1
+            @batch_size = count / 2
             return
           end
-          body = begin
-            raw && !raw.empty? ? JSON.parse(raw) : {}
-          rescue StandardError
-            {}
-          end
-          body = {} unless body.is_a?(Hash)
-
-          if status >= 200 && status < 300
-            @lock.synchronize do
-              @events.shift(events.length)
-              @backoff_s = 0.0
-              @next_attempt_at = 0.0
-            end
-            if body["overQuota"]
-              pause_until((body["quota"] || {})["resetsAt"])
-              log_once("over-quota", OVER_QUOTA_MESSAGE)
-              return
-            end
-            next
-          end
-
-          reason = body["reason"]
-          if status == 403 && reason == "key_revoked"
-            @lock.synchronize do
-              @disabled = true
-              @events.clear
-            end
-            log_once(
-              "revoked",
-              "this project's ingest key was revoked; error reporting is disabled for this process. " \
-              "Rotate the key in realuptime Errors settings and redeploy with the new DSN."
-            )
-            return
-          end
-          if status == 429 && reason == "over_quota"
-            @lock.synchronize { @events.shift(events.length) }
-            pause_until(body["resetsAt"])
-            log_once("over-quota", OVER_QUOTA_MESSAGE)
-            return
-          end
-          if status == 400
-            @lock.synchronize do
-              @events.shift(events.length)
-              @dropped_since_report += dropped_client
-            end
-            log_once(
-              "malformed",
-              "the server refused a batch as malformed: #{body["error"] || "no detail"}. This is an SDK bug worth reporting."
-            )
-            next
-          end
-
-          @lock.synchronize { @dropped_since_report += dropped_client }
-          back_off("transient", "ingest endpoint answered #{status}; buffering and retrying")
-          return
+          commit(count)
+          @dropped_since_report += 1
         end
+        log_once(
+          "oversize",
+          "an event is too large for the ingest endpoint and was dropped; the events after it are still sent."
+        )
+      end
+
+      # Sends one batch. False when the answer says to stop for now.
+      def send_batch
+        events = nil
+        dropped_client = 0
+        @lock.synchronize do
+          settle
+          return false unless due?
+
+          events = @events[0, @batch_size]
+          @in_flight = events.length
+          dropped_client = @dropped_since_report
+          @dropped_since_report = 0
+        end
+        batch = { "sdk" => "#{SDK_NAME}/#{SDK_VERSION}", "droppedClient" => dropped_client, "events" => events }
+        begin
+          payload = JSON.generate(batch)
+          if payload.bytesize > MAX_BATCH_BYTES
+            shrink_or_drop(events.length, dropped_client)
+            return true
+          end
+          status, raw = @opener.call(@endpoint, payload)
+        rescue StandardError
+          @lock.synchronize { @dropped_since_report += dropped_client }
+          back_off("network", "cannot reach the ingest endpoint; buffering and retrying")
+          return false
+        end
+        body = begin
+          raw && !raw.empty? ? JSON.parse(raw) : {}
+        rescue StandardError
+          {}
+        end
+        body = {} unless body.is_a?(Hash)
+
+        if status >= 200 && status < 300
+          @lock.synchronize do
+            commit(events.length)
+            @batch_size = [@batch_size * 2, MAX_EVENTS_PER_BATCH].min
+            @backoff_s = 0.0
+            @next_attempt_at = 0.0
+          end
+          if body["overQuota"]
+            pause_until((body["quota"] || {})["resetsAt"])
+            log_once("over-quota", OVER_QUOTA_MESSAGE)
+            return false
+          end
+          return true
+        end
+
+        reason = body["reason"]
+        if status == 403 && reason == "key_revoked"
+          @lock.synchronize do
+            @disabled = true
+            @events.clear
+          end
+          log_once(
+            "revoked",
+            "this project's ingest key was revoked; error reporting is disabled for this process. " \
+            "Rotate the key in realuptime Errors settings and redeploy with the new DSN."
+          )
+          return false
+        end
+        if status == 429 && reason == "over_quota"
+          @lock.synchronize { commit(events.length) }
+          pause_until(body["resetsAt"])
+          log_once("over-quota", OVER_QUOTA_MESSAGE)
+          return false
+        end
+        if status == 400
+          @lock.synchronize do
+            commit(events.length)
+            @dropped_since_report += dropped_client
+          end
+          log_once(
+            "malformed",
+            "the server refused a batch as malformed: #{body["error"] || "no detail"}. This is an SDK bug worth reporting."
+          )
+          return true
+        end
+        if status == 413
+          shrink_or_drop(events.length, dropped_client)
+          return true
+        end
+
+        @lock.synchronize { @dropped_since_report += dropped_client }
+        back_off("transient", "ingest endpoint answered #{status}; buffering and retrying")
+        false
       end
 
       OVER_QUOTA_MESSAGE = "monthly event quota reached; pausing until the window resets. " \

@@ -28,6 +28,7 @@
 # Sidekiq: require "realuptime/errors/sidekiq"; Realuptime::Errors::Sidekiq.install
 
 require "rbconfig"
+require "securerandom"
 require "realuptime/errors/version"
 require "realuptime/errors/scrub"
 
@@ -51,6 +52,11 @@ module Realuptime
     MAX_LOCAL_VAR_LENGTH = 256
 
     SEND_TIMEOUT_S = 10.0
+    # The intake's body limit (maxErrorsIngestBodyBytes in its
+    # errors_parse.go). Checked before sending because the intake refuses a
+    # declared length without reading the body, which Net::HTTP reports as a
+    # broken pipe, not as a 413.
+    MAX_BATCH_BYTES = 16 * 1024 * 1024
     BACKOFF_START_S = 5.0
     BACKOFF_MAX_S = 300.0
 
@@ -345,7 +351,10 @@ module Realuptime
           "request" => normalize_request(request),
           "fingerprint" => fingerprint,
           "breadcrumbs" => breadcrumbs,
-          "breadcrumbsDropped" => breadcrumbs_dropped
+          "breadcrumbsDropped" => breadcrumbs_dropped,
+          # Kept when a batch is sent again, so the intake can tell a repeat
+          # from a new event (REA-2348).
+          "eventId" => SecureRandom.uuid
         }
         merged_user = scope_user
         if user.is_a?(Hash)

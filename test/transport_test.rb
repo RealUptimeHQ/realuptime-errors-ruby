@@ -162,4 +162,150 @@ class TransportTest < Minitest::Test
     capture(1)
     assert_equal 0, Realuptime::Errors.transport.buffered_count
   end
+
+  # An intake that refuses any batch holding an event named "big".
+  def sized_intake(delay: 0)
+    intake = { status: nil, calls: 0, batches: [] }
+    intake[:opener] = lambda do |_url, body|
+      intake[:calls] += 1
+      sleep(delay) if delay.positive?
+      next [intake[:status], "{}"] if intake[:status]
+
+      batch = JSON.parse(body)
+      next [413, '{"reason":"oversize_body"}'] if batch["events"].any? { |e| e["message"] == "big" }
+
+      intake[:batches] << batch
+      [200, "{}"]
+    end
+    intake
+  end
+
+  def accepted(intake)
+    intake[:batches].flat_map { |b| b["events"].map { |e| e["message"] } }
+  end
+
+  def test_only_the_event_that_is_too_large_is_dropped
+    intake = sized_intake
+    setup_sdk(opener: intake[:opener])
+    intake[:status] = 503
+    names = (0...60).map { |i| i == 17 ? "big" : "e#{i}" }
+    names.each { |name| Realuptime::Errors.capture_message(name) }
+    intake[:status] = nil
+    @clock.advance(6)
+    Realuptime::Errors.flush
+    assert_equal names - ["big"], accepted(intake)
+    assert_equal(1, intake[:batches].sum { |b| b["droppedClient"] })
+    assert_equal(1, @logs.count { |l| l.include?("too large") })
+    calls = intake[:calls]
+    @clock.advance(1000)
+    Realuptime::Errors.flush
+    assert_equal calls, intake[:calls]
+  end
+
+  def test_a_body_over_the_limit_is_never_sent
+    intake = sized_intake
+    setup_sdk(opener: intake[:opener])
+    Realuptime::Errors.transport.enqueue("message" => "x" * Realuptime::Errors::MAX_BATCH_BYTES)
+    Realuptime::Errors.capture_message("small")
+    assert_equal ["small"], accepted(intake)
+    assert_equal 1, intake[:calls]
+  end
+
+  def test_the_worker_and_flushing_threads_never_send_an_event_twice_or_lose_one
+    intake = sized_intake(delay: 0.005)
+    setup_sdk(opener: intake[:opener], background: true)
+    threads = Array.new(8) do |w|
+      Thread.new do
+        10.times do |i|
+          Realuptime::Errors.capture_message("w#{w}-#{i}")
+          Realuptime::Errors.flush
+        end
+      end
+    end
+    threads.each(&:join)
+    Realuptime::Errors.flush
+    assert_equal (0...8).flat_map { |w| (0...10).map { |i| "w#{w}-#{i}" } }.sort, accepted(intake).sort
+  end
+
+  def elapsed
+    start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    yield
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+  end
+
+  def test_events_of_other_threads_never_hold_a_caller
+    [true, false].each do |background|
+      intake = sized_intake(delay: 0.02)
+      setup_sdk(opener: intake[:opener], background: background)
+      stop = false
+      threads = Array.new(8) do
+        Thread.new do
+          slowest = 0
+          until stop
+            slowest = [slowest, elapsed { Realuptime::Errors.capture_message("e") }].max
+            sleep 0.005
+          end
+          slowest
+        end
+      end
+      sleep 0.1
+      flushed = elapsed { Realuptime::Errors.flush }
+      sleep 1
+      stop = true
+      assert_operator threads.map(&:value).max, :<, 0.7
+      assert_operator flushed, :<, 0.7
+    end
+  end
+
+  def test_a_capture_returns_after_its_own_event_was_sent
+    intake = sized_intake(delay: 0.2)
+    setup_sdk(opener: intake[:opener])
+    other = Thread.new { Realuptime::Errors.capture_message("other") }
+    sleep 0.05
+    Realuptime::Errors.capture_message("main")
+    assert_equal %w[other main], accepted(intake)
+    other.join
+  end
+
+  def test_callers_waiting_on_a_failing_intake_do_not_each_try_in_turn
+    intake = sized_intake(delay: 0.2)
+    intake[:status] = 503
+    setup_sdk(opener: intake[:opener])
+    Array.new(8) { Thread.new { Realuptime::Errors.capture_message("e") } }.each(&:join)
+    assert_equal 1, intake[:calls]
+  end
+
+  def test_an_event_captured_by_the_log_callback_is_sent
+    intake = sized_intake
+    setup_sdk(opener: intake[:opener], log: ->(_message) { Realuptime::Errors.capture_message("logged") })
+    Realuptime::Errors.capture_message("big")
+    assert_equal ["logged"], accepted(intake)
+  end
+
+  def test_an_overflow_during_a_delivery_loses_no_later_event
+    intake = sized_intake
+    names = (0...Realuptime::Errors::BUFFER_MAX).map { |i| "e#{i}" }
+    opener = lambda do |url, body|
+      names.each { |name| Realuptime::Errors.capture_message(name) } if intake[:calls].zero?
+      intake[:opener].call(url, body)
+    end
+    setup_sdk(opener: opener)
+    Realuptime::Errors.capture_message("big")
+    assert_equal names, accepted(intake)
+    assert_equal(1, intake[:batches].sum { |b| b["droppedClient"] })
+  end
+
+  def test_an_event_keeps_its_id_when_it_is_sent_again
+    setup_sdk
+    @server.fail_with(RuntimeError.new("the answer was lost"))
+    @server.respond(200, {})
+    capture(1)
+    @clock.advance(6)
+    capture(1)
+    first = @server.batches.fetch(0)["events"].fetch(0)["eventId"]
+    again, other = @server.batches.fetch(1)["events"].map { |e| e["eventId"] }
+    assert_match(/\A[0-9a-f-]{36}\z/, first)
+    assert_equal first, again
+    refute_equal first, other
+  end
 end

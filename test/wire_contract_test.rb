@@ -17,7 +17,7 @@ class WireContractTest < Minitest::Test
     net/http
     uri
     time
-    rbconfig
+    rbconfig securerandom
   ].freeze
 
   def test_stdlib_only
@@ -68,7 +68,7 @@ class WireContractTest < Minitest::Test
   end
 
   V1_KEYS = %w[
-    breadcrumbs breadcrumbsDropped environment exceptionType fingerprint frames message occurredAt release request
+    breadcrumbs breadcrumbsDropped environment eventId exceptionType fingerprint frames message occurredAt release request
   ].freeze
 
   def test_event_field_names_with_no_state_are_exactly_the_v1_set
@@ -138,7 +138,7 @@ class WireContractTest < Minitest::Test
     assert_equal golden.keys.sort, ours.keys.sort
     golden_event = golden["events"].fetch(0)
     our_event = ours["events"].fetch(0)
-    assert_equal golden_event.keys.sort, our_event.keys.sort
+    assert_equal (golden_event.keys + %w[eventId]).sort, our_event.keys.sort
     golden_event.each do |key, value|
       next if value.nil?
 
