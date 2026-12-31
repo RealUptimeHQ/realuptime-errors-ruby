@@ -78,7 +78,7 @@ Sidekiq: `require "realuptime/errors/sidekiq"; Realuptime::Errors::Sidekiq.insta
 | `init(dsn:, release: nil, environment: nil, allow_fields: nil, capture_unhandled: true, send_device_info: true, background: true)` | Installs an `at_exit` reporter unless `capture_unhandled: false`. Safe to call twice; a missing DSN logs once and stays inert. |
 | `capture_exception(exc, request: nil, fingerprint: nil, release: nil, environment: nil, user: nil, tags: nil, context: nil)` | Reports an exception. |
 | `capture_message(message, ...)` | Reports a plain message. |
-| `set_user(id:, email:, username:)` / `set_tag(k, v)` / `set_tags(h)` / `set_context(k, v)` | Sticky identity, tags and context for every later event. |
+| `set_user(id:, email:, username:)` / `set_tag(k, v)` / `set_tags(h)` / `set_context(k, v)` | Sticky identity, tags and context for the current request, job, thread or fiber. Tags and context set at startup apply everywhere. |
 | `add_breadcrumb(message, category: nil, data: nil)` | Bounded trail (last 20), rides the next event. |
 | `flush` | Delivers anything buffered, synchronously. |
 | `RackMiddleware` / `Rails::RailsMiddleware` / `Sidekiq::ServerMiddleware` | Capture unhandled exceptions with minimal request or job context, then re-raise. |
@@ -91,7 +91,7 @@ ruby -Ilib -Itest -e 'Dir["test/*_test.rb"].each { |f| require "./#{f}" }'
 
 ## Version
 
-This mirror tracks SDK_VERSION `0.1.4` in `lib/realuptime/errors/version.rb`,
+This mirror tracks SDK_VERSION `0.1.5` in `lib/realuptime/errors/version.rb`,
 the string every event actually carries on the wire.
 
 ## License

@@ -27,6 +27,7 @@
 # Rails:   require "realuptime/errors/rails"   (Railtie installs everything)
 # Sidekiq: require "realuptime/errors/sidekiq"; Realuptime::Errors::Sidekiq.install
 
+require "fiber"
 require "rbconfig"
 require "securerandom"
 require "realuptime/errors/version"
@@ -64,12 +65,49 @@ module Realuptime
 
     USER_KEYS = %w[id email username].freeze
 
-    # Everything init() keeps. Breadcrumbs and the v2 sticky scope are
-    # bounded at WRITE time so a long-lived process cannot grow them without
-    # limit; the eviction count rides every event as breadcrumbsDropped.
+    # The user, tags, context and breadcrumbs of one unit of work. Bounded at
+    # WRITE time so a long-lived scope cannot grow without limit; the eviction
+    # count rides every event as breadcrumbsDropped.
+    #
+    # While `shared` is set, everything that holds this scope reads and writes
+    # this one object. In every other case a write goes to a copy that only
+    # the writing thread or fiber sees.
+    class Scope
+      attr_reader :state, :lock
+      attr_accessor :breadcrumbs, :breadcrumbs_evicted, :user, :tags, :context, :shared, :wraps_job,
+                    :streaming
+
+      def initialize(state, source = nil, shared: false)
+        @state = state
+        @lock = Mutex.new
+        @shared = shared
+        @breadcrumbs = []
+        @breadcrumbs_evicted = 0
+        @user = nil
+        @tags = {}
+        @context = {}
+        source&.lock&.synchronize do
+          @breadcrumbs = source.breadcrumbs.dup
+          @breadcrumbs_evicted = source.breadcrumbs_evicted
+          @user = source.user
+          @tags = source.tags.dup
+          @context = source.context.dup
+        end
+      end
+
+      def activate
+        previous = Thread.current[SCOPE_KEY]
+        Thread.current[SCOPE_KEY] = self
+        yield
+      ensure
+        Thread.current[SCOPE_KEY] = previous
+      end
+    end
+
+    # Everything init() keeps. `defaults` holds the tags and context set at
+    # startup, which every scope starts with.
     class State
-      attr_reader :dsn, :release, :environment, :allow_fields, :transport, :device, :lock
-      attr_accessor :breadcrumbs, :breadcrumbs_evicted, :user, :tags, :context
+      attr_reader :dsn, :release, :environment, :allow_fields, :transport, :device, :defaults
 
       def initialize(dsn:, release:, environment:, allow_fields:, transport:, device:)
         @dsn = dsn
@@ -78,14 +116,14 @@ module Realuptime
         @allow_fields = allow_fields
         @transport = transport
         @device = device
-        @lock = Mutex.new
-        @breadcrumbs = []
-        @breadcrumbs_evicted = 0
-        @user = nil
-        @tags = {}
-        @context = {}
+        @defaults = Scope.new(self)
       end
     end
+
+    SCOPE_KEY = :__realuptime_errors_scope
+    SCOPE_ENV_KEY = "realuptime.errors.scope"
+    LOADING_FIBER = Fiber.current
+    private_constant :LOADING_FIBER
 
     @state = nil
     @at_exit_installed = false
@@ -176,7 +214,27 @@ module Realuptime
         nil
       end
 
-      # Records one breadcrumb onto the bounded trail. Rides the NEXT captured
+      # Runs the block as one unit of work with its own user, tags, context
+      # and breadcrumbs. A request that already belongs to one (env) keeps it.
+      # inherit starts from what the unit around it has set; the first such block
+      # inside a wraps_job unit is the same job and keeps its scope. Used by
+      # the Rack, Rails and Sidekiq integrations.
+      def isolate(env: nil, inherit: false, wraps_job: false)
+        running = env[SCOPE_ENV_KEY] if env
+        return running.activate { yield } if running&.shared
+
+        scope = open_scope(env, inherit, wraps_job)
+        return yield if scope.nil?
+
+        begin
+          scope.activate { yield }
+        ensure
+          scope.shared = false unless scope.streaming
+        end
+      end
+
+      # Records one breadcrumb onto the current request's, job's or thread's
+      # bounded trail. Rides the NEXT captured
       # event, newest last, at most MAX_BREADCRUMBS_PER_EVENT; older entries
       # are evicted and the eviction count rides as breadcrumbsDropped.
       def add_breadcrumb(message, category: nil, data: nil)
@@ -196,11 +254,11 @@ module Realuptime
           "message" => clip(message, MAX_STRING_LENGTH),
           "data" => crumb_data
         }
-        state.lock.synchronize do
-          state.breadcrumbs << crumb
-          if state.breadcrumbs.length > MAX_BREADCRUMBS_PER_EVENT
-            state.breadcrumbs.shift
-            state.breadcrumbs_evicted += 1
+        change_scope(state) do |scope|
+          scope.breadcrumbs << crumb
+          if scope.breadcrumbs.length > MAX_BREADCRUMBS_PER_EVENT
+            scope.breadcrumbs.shift
+            scope.breadcrumbs_evicted += 1
           end
         end
         nil
@@ -208,7 +266,8 @@ module Realuptime
         nil
       end
 
-      # Sticky identity applied to every subsequent event; nil clears it.
+      # Sticky identity applied to every subsequent event of the current
+      # request, job or thread; nil clears it.
       # Only id / email / username are carried. email and username are
       # "[scrubbed]" before serialization unless the matching allow_fields
       # entry is set. Never raises.
@@ -225,13 +284,15 @@ module Realuptime
           end
           next_user = nil if next_user.empty?
         end
-        state.lock.synchronize { state.user = next_user }
+        change_scope(state) { |scope| scope.user = next_user }
         nil
       rescue StandardError
         nil
       end
 
-      # One sticky tag; nil removes it. Tags past MAX_TAGS_PER_EVENT are
+      # One sticky tag on the current request, job or thread; nil removes it.
+      # A tag set at startup, on the main thread, applies everywhere. Tags
+      # past MAX_TAGS_PER_EVENT are
       # ignored rather than evicting an existing one. Never raises.
       def set_tag(key, value)
         state = @state
@@ -241,12 +302,12 @@ module Realuptime
         return nil if key.empty?
 
         name = clip(key, MAX_CONTEXT_KEY_LENGTH)
-        state.lock.synchronize do
+        change_scope(state, everywhere: true) do |scope|
           if value.nil?
-            state.tags.delete(name)
+            scope.tags.delete(name)
           elsif value.is_a?(String)
-            unless !state.tags.key?(name) && state.tags.length >= MAX_TAGS_PER_EVENT
-              state.tags[name] = clip(value, MAX_STRING_LENGTH)
+            unless !scope.tags.key?(name) && scope.tags.length >= MAX_TAGS_PER_EVENT
+              scope.tags[name] = clip(value, MAX_STRING_LENGTH)
             end
           end
         end
@@ -265,13 +326,14 @@ module Realuptime
       end
 
       # One sticky custom-context entry, or a whole Hash merged in.
-      # set_context(nil) clears everything. Never raises.
+      # set_context(nil) clears everything. It applies where set_tag applies.
+      # Never raises.
       def set_context(key, value = nil)
         state = @state
         return nil if state.nil?
 
         if key.nil?
-          state.lock.synchronize { state.context = {} }
+          change_scope(state, everywhere: true) { |scope| scope.context.clear }
           return nil
         end
         if key.is_a?(Hash)
@@ -282,12 +344,12 @@ module Realuptime
         return nil if key.empty?
 
         name = clip(key, MAX_CONTEXT_KEY_LENGTH)
-        state.lock.synchronize do
+        change_scope(state, everywhere: true) do |scope|
           if value.nil?
-            state.context.delete(name)
+            scope.context.delete(name)
           elsif value.is_a?(String)
-            unless !state.context.key?(name) && state.context.length >= MAX_CONTEXT_ENTRIES
-              state.context[name] = clip(value, MAX_STRING_LENGTH)
+            unless !scope.context.key?(name) && scope.context.length >= MAX_CONTEXT_ENTRIES
+              scope.context[name] = clip(value, MAX_STRING_LENGTH)
             end
           end
         end
@@ -332,14 +394,13 @@ module Realuptime
         scope_context = {}
         device = nil
         if state
-          state.lock.synchronize do
-            breadcrumbs = state.breadcrumbs.dup unless state.breadcrumbs.empty?
-            breadcrumbs_dropped = state.breadcrumbs_evicted
-            scope_user = state.user.dup if state.user
-            scope_tags = state.tags.dup
-            scope_context = state.context.dup
-            device = state.device.dup if state.device
-          end
+          scope = Scope.new(state, current_scope(state) || state.defaults)
+          breadcrumbs = scope.breadcrumbs unless scope.breadcrumbs.empty?
+          breadcrumbs_dropped = scope.breadcrumbs_evicted
+          scope_user = scope.user.dup if scope.user
+          scope_tags = scope.tags
+          scope_context = scope.context
+          device = state.device.dup if state.device
         end
         event = {
           "occurredAt" => iso_time(now_f),
@@ -408,6 +469,50 @@ module Realuptime
       end
 
       private
+
+      def current_scope(state)
+        scope = Thread.current[SCOPE_KEY]
+        scope if scope && scope.state.equal?(state)
+      end
+
+      # Applies the block to the current scope. everywhere also applies it to
+      # the defaults of every other scope when the caller is startup code.
+      def change_scope(state, everywhere: false, &change)
+        scope = current_scope(state)
+        unless scope&.shared
+          scope = Scope.new(state, scope || state.defaults)
+          Thread.current[SCOPE_KEY] = scope
+          state.defaults.lock.synchronize { change.call(state.defaults) } if everywhere && startup?
+        end
+        scope.lock.synchronize { change.call(scope) }
+      end
+
+      # The main thread, outside a fiber that a scheduler or an Enumerator runs.
+      # Ruby before 3.2 doesn't tell all of those apart, so there it is the
+      # fiber that loaded this file.
+      def startup?
+        return false unless Thread.current == Thread.main
+
+        RUBY_VERSION.to_f >= 3.2 ? Fiber.blocking? : Fiber.current.equal?(LOADING_FIBER)
+      end
+
+      def open_scope(env, inherit, wraps_job)
+        state = @state
+        return nil if state.nil?
+
+        outer = current_scope(state) if inherit
+        outer = nil unless outer&.shared
+        if outer&.wraps_job && !wraps_job
+          outer.wraps_job = false
+          return nil
+        end
+        scope = Scope.new(state, outer || state.defaults, shared: true)
+        scope.wraps_job = wraps_job
+        env[SCOPE_ENV_KEY] = scope if env
+        scope
+      rescue StandardError
+        nil
+      end
 
       def parse_backtrace_line(line)
         match = /\A(.*?):(\d+)(?::in [`'](.*)')?\z/.match(line.to_s)

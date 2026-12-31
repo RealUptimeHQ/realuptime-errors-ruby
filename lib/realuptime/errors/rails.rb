@@ -62,8 +62,14 @@ module Realuptime
       end
 
       # Reports a job's failure and re-raises. Usable without ActiveJob
-      # (tests, or a hand-rolled job runner): yield the work.
-      def self.perform_reporting(job)
+      # (tests, or a hand-rolled job runner): yield the work. Every job gets
+      # its own user, tags, context and breadcrumbs; a job that runs inside a
+      # request starts with the request's.
+      def self.perform_reporting(job, &block)
+        Realuptime::Errors.isolate(inherit: true) { run_and_report(job, &block) }
+      end
+
+      def self.run_and_report(job)
         yield
       rescue Exception => e # rubocop:disable Lint/RescueException
         begin
@@ -78,6 +84,8 @@ module Realuptime
         end
         raise
       end
+
+      private_class_method :run_and_report
 
       # `include`d into ActiveJob::Base by the Railtie.
       module ActiveJobExtension

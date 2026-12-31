@@ -26,10 +26,21 @@ module Realuptime
     # and dead-set handling is untouched. Job ARGUMENTS are never captured:
     # that is where the customer's users' data lives. Sidekiq's retry count
     # rides as a tag so "first failure" and "24th retry" are tellable apart.
-    # Every retry reports its own event; that is the honest count.
+    # Every retry reports its own event; that is the honest count. Every job
+    # gets its own user, tags, context and breadcrumbs; one that runs inside a
+    # request starts with the request's.
     module Sidekiq
       class ServerMiddleware
-        def call(worker, job, queue)
+        def call(worker, job, queue, &block)
+          wraps_job = job.is_a?(Hash) && job.key?("wrapped")
+          Realuptime::Errors.isolate(inherit: true, wraps_job: wraps_job) do
+            call_and_report(worker, job, queue, &block)
+          end
+        end
+
+        private
+
+        def call_and_report(worker, job, queue)
           yield
         rescue Exception => e # rubocop:disable Lint/RescueException
           Realuptime::Errors::Sidekiq.report(e, worker, job, queue)

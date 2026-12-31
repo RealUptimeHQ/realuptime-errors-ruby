@@ -17,7 +17,7 @@ class WireContractTest < Minitest::Test
     net/http
     uri
     time
-    rbconfig securerandom
+    rbconfig securerandom fiber
   ].freeze
 
   def test_stdlib_only
