@@ -18,13 +18,13 @@ module Realuptime
     # Delivery runs on ONE background thread per process, woken by enqueue
     # and by the backoff timer. Forking servers (Puma clustered, Unicorn,
     # Sidekiq under a preforking supervisor) are handled by re-spawning the
-    # worker when the pid changes: a thread does not survive fork, and a
-    # buffer that was filling in the parent must keep flushing in the child.
-    # `flush` is synchronous and is what at_exit, tests and job-finished
-    # hooks call. One thread sends at a time, one batch per turn, so no event
-    # is sent twice side by side. A caller sends or waits only until the
-    # events that were there when it called are gone or delivery backs off, so
-    # events that other threads add meanwhile never hold it.
+    # worker when the pid changes: a thread does not survive fork. The events
+    # in the buffer at that moment stay the parent's, or each process would
+    # send them. `flush` waits for that thread, but never past its limit. One
+    # thread sends at a time, one batch per turn, so no event is sent twice
+    # side by side. A caller sends or waits only until the events that were
+    # there when it called are gone or delivery backs off, so events that
+    # other threads add meanwhile never hold it.
     #
     # A batch that is too large (413, or over MAX_BATCH_BYTES before it is
     # sent) is halved until it fits. An event that is too large on its own is
@@ -42,7 +42,7 @@ module Realuptime
         @wake = ConditionVariable.new
         @turn = ConditionVariable.new
         @sender = nil
-        @sender_pid = Process.pid
+        @pid = Process.pid
         @enqueued = 0
         @nested_target = 0
         @events = []
@@ -56,8 +56,10 @@ module Realuptime
         @disabled = false
         @logged_kinds = {}
         @worker = nil
-        @worker_pid = nil
         @closing = false
+        # AWS Lambda freezes the process as soon as the handler returns.
+        @hold = background && ENV.key?("AWS_LAMBDA_FUNCTION_NAME")
+        @unanswered = false
       end
 
       # Test and diagnostics seams.
@@ -75,6 +77,7 @@ module Realuptime
 
       def enqueue(event)
         target = nil
+        notice_fork
         @lock.synchronize do
           return if @disabled
 
@@ -92,14 +95,45 @@ module Realuptime
         if @background
           ensure_worker
           @lock.synchronize { @wake.signal }
+          @unanswered = !flush(EXIT_LIMIT_S) if @hold && !@unanswered
         else
           send_until(target)
         end
       end
 
-      # Sends what is due, synchronously on the calling thread. Never raises.
-      def flush
-        send_until(@enqueued)
+      # Sends what is due, for at most `limit_s`. Without a background thread
+      # and without a limit, the calling thread sends. False when the limit
+      # came first. Never raises.
+      def flush(limit_s = nil)
+        notice_fork
+        return send_until(@enqueued) if Thread.current == @worker || !(@background || limit_s)
+
+        unless @background
+          Thread.new { send_until(@enqueued) }.join(limit_s)
+          return
+        end
+        ensure_worker unless @lock.synchronize { @events.empty? }
+        deadline = monotonic + (limit_s || SEND_TIMEOUT_S)
+        @lock.synchronize do
+          target = @enqueued
+          @wake.signal
+          while pending?(target) && (left = deadline - monotonic).positive?
+            @turn.wait(@lock, left)
+          end
+          !pending?(target)
+        end
+      rescue StandardError => e
+        log_once("internal", "delivery failed internally: #{e.class}: #{e.message}")
+      end
+
+      # flush for exit!, which a signal handler may call, where Ruby allows no
+      # lock.
+      def finish_abruptly(limit_s)
+        worker = @worker
+        return if @pid != Process.pid || worker.nil? || worker == Thread.current
+
+        deadline = monotonic + limit_s
+        sleep(0.005) while worker.alive? && (@sender || due?) && monotonic < deadline
       end
 
       # Stops the worker thread (test seam / at_exit).
@@ -114,6 +148,10 @@ module Realuptime
       end
 
       private
+
+      def monotonic
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
 
       # Returns once the first `target` events ever enqueued are gone, or
       # nothing is due.
@@ -138,12 +176,6 @@ module Realuptime
       # sends the event after this batch.
       def nested?(target)
         @lock.synchronize do
-          if @sender_pid != Process.pid
-            # The thread that was sending does not exist after a fork.
-            @turn = ConditionVariable.new
-            @sender = nil
-            @sender_pid = Process.pid
-          end
           return false unless @sender == Thread.current
 
           @nested_target = target
@@ -169,6 +201,7 @@ module Realuptime
           nested = @nested_target
           @nested_target = 0
           @sender = nil
+          @unanswered = false
           @turn.broadcast
           nested
         end
@@ -195,12 +228,24 @@ module Realuptime
         [res.code.to_i, res.body]
       end
 
-      def ensure_worker
-        pid = Process.pid
-        @lock.synchronize do
-          return if @worker&.alive? && @worker_pid == pid
+      # No other thread exists in a forked child, and what the parent has not
+      # sent yet stays the parent's.
+      def notice_fork
+        return if @pid == Process.pid
 
-          @worker_pid = pid
+        @pid = Process.pid
+        @lock = Mutex.new
+        @wake = ConditionVariable.new
+        @turn = ConditionVariable.new
+        @sender = @worker = nil
+        @events = []
+        @dropped_since_report = @in_flight = @evicted_in_flight = 0
+      end
+
+      def ensure_worker
+        @lock.synchronize do
+          return if @worker&.alive?
+
           @closing = false
           @worker = Thread.new { worker_loop }
           @worker.name = "realuptime-errors" if @worker.respond_to?(:name=)
@@ -222,7 +267,7 @@ module Realuptime
               @wake.wait(@lock, wait_s) if wait_s
             end
           end
-          flush
+          send_until(@enqueued)
         end
       rescue StandardError
         nil

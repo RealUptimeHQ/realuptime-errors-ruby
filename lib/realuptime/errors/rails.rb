@@ -21,7 +21,8 @@ module Realuptime
     #   - RailsMiddleware at the outermost position of the Rack stack: an
     #     exception that escapes, or one Rails swallowed into its own error
     #     page (action_dispatch.exception), is reported ONCE with method,
-    #     path and the matched controller#action as the route template.
+    #     path and the matched controller#action as the route template. Not
+    #     one Rails answers with a status below 500.
     #   - an ActiveJob around_perform hook that reports a job's unhandled
     #     exception with the job class as the fingerprint key and re-raises,
     #     so retry_on / discard_on keep working exactly as before. A job that
@@ -48,10 +49,35 @@ module Realuptime
         nil
       end
 
+      DETAILED_PAGE_KEY = "realuptime_errors.detailed_page_exception"
+
+      # In development Rails draws its own detailed page and tells nobody
+      # about the exception except these interceptors.
+      def self.note_detailed_page(request, exc)
+        env = request.env
+        env[DETAILED_PAGE_KEY] = exc if env["action_dispatch.show_detailed_exceptions"]
+      rescue StandardError
+        nil
+      end
+
+      # Rails answers some exceptions with a 404 or another status below 500,
+      # such as RoutingError, RecordNotFound and ParameterMissing. Those are a
+      # visitor's mistake, not the app's.
+      def self.visitor_mistake?(exc)
+        ::ActionDispatch::ExceptionWrapper.new(nil, exc).status_code < 500
+      rescue StandardError, NotImplementedError
+        false
+      end
+
       class RailsMiddleware < RackMiddleware
         private
 
+        def swallowed_exception(env)
+          super || env[DETAILED_PAGE_KEY]
+        end
+
         def report(exc, env)
+          return if Realuptime::Errors.asked_to_stop?(exc) || Realuptime::Errors::Rails.visitor_mistake?(exc)
           return if already_reported?(exc)
 
           Realuptime::Errors.capture_exception(exc, request: Realuptime::Errors::Rails.request_context(env),
@@ -72,6 +98,8 @@ module Realuptime
       def self.run_and_report(job)
         yield
       rescue Exception => e # rubocop:disable Lint/RescueException
+        raise if Realuptime::Errors.asked_to_stop?(e)
+
         begin
           job_name = job.class.name.to_s
           Realuptime::Errors.capture_exception(
@@ -133,6 +161,14 @@ module Realuptime
 
           initializer "realuptime_errors.middleware" do |app|
             app.config.middleware.insert_before(0, Realuptime::Errors::Rails::RailsMiddleware)
+          end
+
+          initializer "realuptime_errors.detailed_page" do
+            if defined?(::ActionDispatch::DebugExceptions) && ::ActionDispatch::DebugExceptions.respond_to?(:register_interceptor)
+              ::ActionDispatch::DebugExceptions.register_interceptor do |request, exc|
+                Realuptime::Errors::Rails.note_detailed_page(request, exc)
+              end
+            end
           end
 
           initializer "realuptime_errors.active_job" do

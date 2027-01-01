@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.6 (2027-01-01)
+
+
+### Bug Fixes
+
+* **errors-ruby:** count a captured error once when the program ends from it
+* **errors-ruby:** report a failure in a method the rescue calls
+* **errors-ruby:** report an error Ruby itself raises in a rescue
+* **errors:** deliver where a process ends without its exit hooks
+* **errors:** hide a base64 secret whole wherever its first sign stands
+* **errors:** hide a base64 secret with a plus sign whole
+* **errors:** hide a dotted token whole, and never send an empty text from PHP
+* **errors:** hide more secrets of well-known services before an error is sent
+* **errors:** hide more secrets of well-known services before an error is sent
+* **errors:** never hold a customer's app while a report is sent
+* **errors:** never hold a customer's app while a report is sent
+* **errors:** report crashes in Go, PHP, Python and Ruby once and leave them crashes
+* **errors:** share one exit limit and keep early startup errors
+
 ## 0.1.5 (2026-12-31)
 
 

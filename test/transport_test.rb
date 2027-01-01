@@ -308,4 +308,36 @@ class TransportTest < Minitest::Test
     assert_equal first, again
     refute_equal first, other
   end
+
+  def test_a_silent_service_holds_neither_a_capture_nor_a_flush_past_its_limit
+    answer = Queue.new
+    sent = Queue.new
+    transport = Realuptime::Errors::Transport.new("https://x", opener: lambda { |_url, body|
+      answer.pop
+      sent << JSON.parse(body)["events"].map { |event| event["message"] }
+      [200, "{}"]
+    })
+    took = lambda do |&block|
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      block.call
+      Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    end
+    assert_operator took.call { transport.enqueue({ "message" => "a" }) }, :<, 0.2
+    assert_in_delta 0.3, took.call { transport.flush(0.3) }, 0.2
+    answer << true
+    assert_operator took.call { transport.flush(5) }, :<, 1
+    assert_equal ["a"], sent.pop
+    inline = Realuptime::Errors::Transport.new("https://x", background: false, log: ->(_line) {}, opener: lambda { |_url, _body|
+      raise IOError unless answer.closed?
+
+      sleep
+    })
+    inline.enqueue({ "message" => "b" })
+    inline.instance_variable_set(:@next_attempt_at, 0.0)
+    answer.close
+    assert_in_delta 0.3, took.call { inline.flush(0.3) }, 0.2
+    assert_equal 0, transport.buffered_count
+  ensure
+    transport&.close
+  end
 end

@@ -63,6 +63,7 @@ class WireContractTest < Minitest::Test
 
   def test_backoff_and_timeout_match_the_js_sdk
     assert_equal 10.0, Realuptime::Errors::SEND_TIMEOUT_S
+    assert_equal 3.0, Realuptime::Errors::EXIT_LIMIT_S
     assert_equal 5.0, Realuptime::Errors::BACKOFF_START_S
     assert_equal 300.0, Realuptime::Errors::BACKOFF_MAX_S
   end

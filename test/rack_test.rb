@@ -45,6 +45,19 @@ class RackMiddlewareTest < Minitest::Test
     assert_equal 1, @server.events.length
   end
 
+  # Sinatra answers in production itself and keeps the error in the env.
+  def test_reports_what_sinatra_answers_with_a_500_and_nothing_below
+    setup_sdk
+    [[500, RuntimeError], [404, IndexError], [400, ArgumentError]].each do |status, type|
+      app = lambda do |e|
+        e["sinatra.error"] = type.new("x")
+        [status, {}, ["answered"]]
+      end
+      Realuptime::Errors::RackMiddleware.new(app).call(env)
+    end
+    assert_equal ["RuntimeError"], (@server.events.map { |event| event["exceptionType"] })
+  end
+
   def test_mount_prefix_is_part_of_the_path
     setup_sdk
     app = ->(_env) { raise "x" }
@@ -58,5 +71,13 @@ class RackMiddlewareTest < Minitest::Test
     Realuptime::Errors.close
     app = ->(_env) { raise "x" }
     assert_raises(RuntimeError) { Realuptime::Errors::RackMiddleware.new(app).call(env) }
+  end
+
+  def test_a_server_that_is_asked_to_stop_during_a_request_has_no_error
+    setup_sdk
+    [SignalException.new("SIGTERM"), SystemExit.new].each do |stop|
+      assert_raises(stop.class) { Realuptime::Errors::RackMiddleware.new(->(_env) { raise stop }).call({}) }
+    end
+    assert_empty @server.calls
   end
 end

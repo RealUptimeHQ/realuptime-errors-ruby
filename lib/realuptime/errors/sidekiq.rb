@@ -43,7 +43,7 @@ module Realuptime
         def call_and_report(worker, job, queue)
           yield
         rescue Exception => e # rubocop:disable Lint/RescueException
-          Realuptime::Errors::Sidekiq.report(e, worker, job, queue)
+          Realuptime::Errors::Sidekiq.report(e, worker, job, queue) unless Realuptime::Errors.asked_to_stop?(e)
           raise
         end
       end
@@ -74,10 +74,6 @@ module Realuptime
 
         ::Sidekiq.configure_server do |config|
           config.server_middleware { |chain| chain.add ServerMiddleware }
-          # Flush what the worker buffered before the process exits; Sidekiq
-          # fires :shutdown on a clean stop (TSTP/TERM), which is where a
-          # last in-flight batch would otherwise be lost.
-          config.on(:shutdown) { Realuptime::Errors.flush } if config.respond_to?(:on)
         end
         true
       end

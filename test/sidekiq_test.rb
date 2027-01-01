@@ -47,9 +47,7 @@ class SidekiqIntegrationTest < Minitest::Test
 
   def test_install_adds_the_middleware_to_a_sidekiq_shaped_config
     chain = []
-    shutdown = []
     config = Object.new
-    config.define_singleton_method(:on) { |event, &block| shutdown << [event, block] }
     fake_sidekiq = Module.new
     fake_sidekiq.define_singleton_method(:configure_server) { |&block| block.call(config) }
     Object.const_set(:Sidekiq, fake_sidekiq)
@@ -59,9 +57,17 @@ class SidekiqIntegrationTest < Minitest::Test
       config.define_singleton_method(:server_middleware) { |&block| block.call(chain) }
       assert Realuptime::Errors::Sidekiq.install
       assert_equal [Realuptime::Errors::Sidekiq::ServerMiddleware], chain
-      assert_equal [:shutdown], shutdown.map(&:first)
     ensure
       Object.send(:remove_const, :Sidekiq)
     end
+  end
+
+  def test_a_job_that_sidekiq_stops_and_puts_back_is_not_an_error
+    setup_sdk
+    shutdown = Class.new(Interrupt)
+    assert_raises(shutdown) do
+      Realuptime::Errors::Sidekiq::ServerMiddleware.new.call(ChargeWorker.new, {}, "default") { raise shutdown }
+    end
+    assert_empty @server.calls
   end
 end

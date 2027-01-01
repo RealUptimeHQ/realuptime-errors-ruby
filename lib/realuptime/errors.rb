@@ -53,6 +53,8 @@ module Realuptime
     MAX_LOCAL_VAR_LENGTH = 256
 
     SEND_TIMEOUT_S = 10.0
+    # The longest the end of a program waits for its last reports.
+    EXIT_LIMIT_S = 3.0
     # The intake's body limit (maxErrorsIngestBodyBytes in its
     # errors_parse.go). Checked before sending because the intake refuses a
     # declared length without reading the body, which Net::HTTP reports as a
@@ -127,6 +129,7 @@ module Realuptime
 
     @state = nil
     @at_exit_installed = false
+    @report_at_exit = false
 
     class << self
       # Initializes the SDK. Safe to call twice (last call wins); a missing
@@ -140,7 +143,8 @@ module Realuptime
       #                       "user.email" / "user.username". Never a global
       #                       switch.
       #   capture_unhandled   installs an at_exit hook that reports the
-      #                       exception a process is dying from (default on)
+      #                       exception a process is dying from, unless
+      #                       capture_exception already did (default on)
       #   send_device_info    runtime/platform facts about THIS process,
       #                       never hostname or IP (default on)
       #   background          deliver on a background thread (default on);
@@ -162,7 +166,8 @@ module Realuptime
           transport: transport,
           device: send_device_info ? detect_device : nil
         )
-        install_at_exit if capture_unhandled
+        @report_at_exit = true if capture_unhandled
+        install_at_exit
         nil
       rescue StandardError => e
         safe_log(log, "[realuptime-errors] init failed: #{e.class}: #{e.message}")
@@ -193,6 +198,7 @@ module Realuptime
                                                   user: user, tags: tags, context: context)
                 end
         state.transport.enqueue(Scrub.scrub_event(event, state.allow_fields))
+        mark_captured(exc) if exc.is_a?(Exception)
         nil
       rescue StandardError => e
         safe_log(nil, "[realuptime-errors] capture_exception failed: #{e.class}: #{e.message}")
@@ -358,7 +364,8 @@ module Realuptime
         nil
       end
 
-      # Delivers anything buffered, synchronously. Never raises.
+      # Delivers anything buffered and returns when that is done, or after
+      # SEND_TIMEOUT_S. Never raises.
       def flush
         @state&.transport&.flush
         nil
@@ -374,6 +381,12 @@ module Realuptime
         nil
       rescue StandardError
         nil
+      end
+
+      # What ends a program or a worker thread on purpose, such as a server's
+      # SIGTERM, Ctrl-C or Sidekiq::Shutdown, is not an error.
+      def asked_to_stop?(error)
+        error.is_a?(SystemExit) || error.is_a?(SignalException)
       end
 
       # Exposed for tests and adapters.
@@ -539,15 +552,118 @@ module Realuptime
         nil
       end
 
+      def mark_captured(exc)
+        exc.instance_variable_set(:@__realuptime_captured, exc.object_id)
+      rescue StandardError
+        nil
+      end
+
+      # Whether the error the process dies from was reported before: this very
+      # object, or the one it wraps.
+      def already_captured?(exc)
+        until exc.nil?
+          return true if exc.instance_variable_defined?(:@__realuptime_captured) &&
+                         exc.instance_variable_get(:@__realuptime_captured) == exc.object_id
+
+          exc = wraps_cause?(exc) ? exc.cause : nil
+        end
+        false
+      rescue StandardError
+        false
+      end
+
+      # Ruby gives every error raised in a rescue a cause, a new failure in
+      # there too. A wrapper is raised by the code of a method that was running
+      # when the cause was rescued, or by a block in it. A new error raised
+      # right there looks the same and is taken for one; an error from a method
+      # called there is a different one and gets its own report.
+      def wraps_cause?(exc)
+        return false if exc.cause.nil?
+
+        frames = exc.backtrace_locations
+        return exc.backtrace == exc.cause.backtrace if frames.nil?
+        return false if raised_by_ruby?(exc)
+
+        rescuer = rescuer_index(frames, exc.cause.backtrace_locations || [])
+        index = 0
+        while index < rescuer
+          index = enclosing_index(frames, index)
+          return false if index.nil?
+        end
+        true
+      end
+
+      # Where the method that rescued the cause stands in the backtrace. The
+      # calls outside it are the same in both. Until Ruby 3.3 a rescue has a
+      # frame of its own right before it. Without one it is the first frame,
+      # from the outside, that has moved on.
+      def rescuer_index(frames, cause_frames)
+        shared = 0
+        shared += 1 while shared < frames.length && shared < cause_frames.length &&
+                          same_call?(frames[-1 - shared], cause_frames[-1 - shared])
+        first = frames.length - shared
+        marked = ((first - 1)...frames.length).find do |index|
+          index.positive? && frames[index - 1].label.start_with?("rescue in ", "ensure in ") &&
+            same_method?(frames[index], cause_frames[index - frames.length])
+        end
+        return marked if marked
+
+        first.positive? && same_method?(frames[first - 1], cause_frames[-1 - shared]) ? first - 1 : first
+      end
+
+      def same_method?(one, other)
+        !other.nil? && one.path == other.path && one.label == other.label
+      end
+
+      def same_call?(one, other)
+        same_method?(one, other) && one.lineno == other.lineno && call_node(one) == call_node(other)
+      end
+
+      # Tells two calls on one line apart, where Ruby can.
+      def call_node(frame)
+        return nil unless defined?(::RubyVM::AbstractSyntaxTree) &&
+                          ::RubyVM::AbstractSyntaxTree.respond_to?(:node_id_for_backtrace_location)
+
+        ::RubyVM::AbstractSyntaxTree.node_id_for_backtrace_location(frame)
+      end
+
+      # The frame of the code that a block or a rescue is written in, or nil
+      # for a method, which starts a call of its own.
+      def enclosing_index(frames, index)
+        inner = frames[index]
+        outer = ((index + 1)...frames.length).find do |i|
+          frames[i].path == inner.path && frames[i].base_label == inner.base_label
+        end
+        outer if outer && (nesting(frames[outer]) <=> nesting(inner)).negative?
+      end
+
+      def nesting(frame)
+        blocks = frame.label[/\bblock \((\d+) levels\) in /, 1] || (frame.label =~ /\bblock in / ? 1 : 0)
+        [blocks.to_i, frame.label.scan(/\b(?:rescue|ensure) in /).length]
+      end
+
+      # The errors Ruby raises without a method call of its own in the
+      # backtrace, and everything outside StandardError, such as a signal.
+      def raised_by_ruby?(exc)
+        case exc
+        when NameError, FrozenError, LocalJumpError, TypeError then true
+        when StandardError then defined?(::NoMatchingPatternError) ? exc.is_a?(::NoMatchingPatternError) : false
+        else true
+        end
+      end
+
       def install_at_exit
         return if @at_exit_installed
 
         @at_exit_installed = true
+        ExitBang.install
         at_exit do
           begin
             error = $!
-            capture_exception(error) if error.is_a?(Exception) && !error.is_a?(SystemExit)
-            flush
+            if @report_at_exit && error.is_a?(Exception) && !asked_to_stop?(error) && !already_captured?(error)
+              capture_exception(error)
+            end
+            transport&.flush(EXIT_LIMIT_S)
           rescue StandardError
             nil
           end
@@ -599,5 +715,6 @@ module Realuptime
   end
 end
 
+require "realuptime/errors/exit_bang"
 require "realuptime/errors/transport"
 require "realuptime/errors/rack"

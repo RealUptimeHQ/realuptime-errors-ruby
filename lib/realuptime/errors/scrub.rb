@@ -10,12 +10,15 @@ module Realuptime
     # by test/vendored_vectors_test.rb) pin all four implementations -- JS,
     # Python, this one, and the server's second net -- to identical output.
     #
-    # The five pattern rules, in the shared order:
+    # The pattern rules, in the shared order. The secrets of well-known
+    # services (SECRET_TOKENS, SECRET_ADDRESSES) go before them, whole, so that
+    # no general rule cuts one:
     #   1. JWT three-dot shape
     #   2. prefixed keys (sk_/pk_/rk_/ghp_/gho_/ghs_/xox?_/rua_/rue_/ru_live_)
     #   3. card-shaped digit runs, 13-19 digits, Luhn-checked
     #   4. long hex runs (32+)
     #   5. long base64-ish runs (40+)
+    #   6. values named as a credential
     #
     # REMOVAL (value replaced whole) unless allow-listed by name:
     #   - headers authorization / proxy-authorization / cookie / set-cookie
@@ -29,13 +32,54 @@ module Realuptime
       REMOVED_HEADERS = %w[authorization proxy-authorization cookie set-cookie].freeze
       REMOVED_USER_FIELDS = %w[user.email user.username].freeze
 
-      JWT_RE = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b/.freeze
-      PREFIXED_KEY_RE = /\b(?:sk|pk|rk|ghp|gho|ghs|xox[a-z]|rua|rue|ru_live|whsec)_[A-Za-z0-9_-]{8,}/.freeze
-      AWS_KEY_RE = /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/.freeze
+      JWT_RE = /(?a:\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b)/.freeze
+      PREFIXED_KEY_RE = /(?a:\b(?:sk|pk|rk|ghp|gho|ghs|xox[a-z]|rua|rue|ru_live|whsec)_[A-Za-z0-9_-]{8,})/.freeze
+      AWS_KEY_RE = /(?a:\b(?:AKIA|ASIA)[0-9A-Z]{16}\b)/.freeze
       CARD_RE = /(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/.freeze
-      HEX_RE = /\b[0-9a-fA-F]{32,}\b/.freeze
+      HEX_RE = /(?a:\b[0-9a-fA-F]{32,}\b)/.freeze
       BASE64_RE = /(?<![A-Za-z0-9+_=-])[A-Za-z0-9+_-]{40,}={0,2}/.freeze
-      URL_CREDS_RE = %r{\b([a-zA-Z][a-zA-Z0-9+.-]{0,31})://[^\s/@:]+:[^\s/@]+@}.freeze
+      URL_CREDS_RE = %r{(?a:\b)([a-zA-Z][a-zA-Z0-9+.-]{0,31})://[^\s/@:]*:[^\s/@]+@}.freeze
+
+      # The secrets known by their shape: secretFormats in scrub-vectors.json,
+      # which names each one and is compared with these lists by the tests.
+      # Change it there and in all five SDKs together.
+      SECRET_BEFORE = '(^|[^A-Za-z0-9]|\\\\(?:[nrt]|u[0-9A-Fa-f]{4})|%(?:25)*[0-7][0-9A-Fa-f]|\\[[0-9;]{1,16}m)'
+      SECRET_AFTER = '[A-Za-z0-9+_-]*'
+      SECRET_TOKENS = [
+        'gh[pousr]_[A-Za-z0-9_-]{16,}(?:\\.[A-Za-z0-9_-]{16,}){0,2}|github_pat_[A-Za-z0-9_]{20,}',
+        'gl(?:pat|dt|rt|rtr|cbt|ptt|ft|imt|agent|oas|soat|ffct|wt)-[A-Za-z0-9_-]{16,}(?:\\.[A-Za-z0-9_-]{2,}){0,2}|GR1348941[A-Za-z0-9_-]{16,}',
+        'xox[a-z](?:\\.xox[a-z])?-(?:[A-Za-z0-9-]|\\[scrubbed\\]){6,}|x(?:app|wfp)-[0-9]-(?:[A-Za-z0-9-]|\\[scrubbed\\]){6,}',
+        '(?:bot)?[0-9]{8,12}(?::|%(?:25)*3[Aa])AA[A-Za-z0-9_-]{20,}',
+        '(?:[MNO][DTjz][AEIMQUYcgk][0-5w-z]){5,}[A-Za-z0-9]{0,4}\\.[A-Za-z0-9_-]{6}\\.[A-Za-z0-9_-]{20,}',
+        'AIza[A-Za-z0-9_-]{30,}|AQ\\.A[A-Za-z0-9_-]{20,}|ya29\\.[A-Za-z0-9_-]{20,}|GOCSPX-[A-Za-z0-9_-]{20,}|1//0[A-Za-z0-9_-]{20,}',
+        'sk-(?:ant|proj|svcacct|admin|None|or|lf)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{20,}',
+        '(?:hf|r8|gsk)_[A-Za-z0-9]{30,}|(?:pplx|xai|csk)-[A-Za-z0-9]{30,}|(?:nvapi|tvly)-[A-Za-z0-9_-]{24,}|lsv2_(?:pt|sk)_[A-Za-z0-9_]{24,}|pcsk_[A-Za-z0-9_]{24,}',
+        '[spr]k_(?:live|test|prod|org)_[A-Za-z0-9_-]{8,}|(?:sub_)?whsec_[A-Za-z0-9_+/=-]{8,}',
+        'ru_(?:live|staff|client|ev|wb|scim)_[a-z_-]{0,60}[A-Z0-9][A-Za-z0-9_-]{7,}|ru[ae]_[0-9a-f]{8,}|hb_[a-z_-]{0,60}[A-Z0-9][A-Za-z0-9_-]{7,}',
+        '(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\\b|ABSK[A-Za-z0-9+/]{30,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=_-]{16,}',
+        '[A-Za-z0-9_~.]{3}[0-9]Q~[A-Za-z0-9_~.-]{30,}',
+        'cf(?:k|ut|at|oat|ast)_[A-Za-z0-9_-]{30,}|do[oprs]_v1_[0-9a-f]{30,}|fo1_[A-Za-z0-9_-]{30,}|fm[12][ar]?_(?:[A-Za-z0-9+/=]|\\[scrubbed\\]){20,}|HRKU-[A-Za-z0-9_-]{30,}|nf[a-z]_[A-Za-z0-9]{30,}|vc[a-z]_[A-Za-z0-9]{24,}|vercel_blob_rw_[A-Za-z0-9_]{20,}',
+        'sbp_[0-9a-f]{30,}|sb_secret_[A-Za-z0-9_-]{20,}|pscale_(?:tkn|pw|oauth)_[A-Za-z0-9_=.-]{20,}|dapi[0-9a-f]{32}',
+        'shp[a-z]{2}_[A-Za-z0-9]{24,}|sq0[a-z]{3}-[A-Za-z0-9_-]{20,}|EAA[A-Za-z0-9_-]{40,}',
+        'SG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}|re_[A-Za-z0-9]{8}_[A-Za-z0-9]{20,}|x(?:keysib|smtpsib)-[A-Za-z0-9-]{20,}|key-[0-9a-f]{32}',
+        'npm_[A-Za-z0-9]{30,}|pypi-AgE[A-Za-z0-9_-]{16,}|rubygems_[0-9a-f]{40,}|cio[A-Za-z0-9]{32}|oy2[a-z0-9]{43}|dckr_[a-z]{3}_[A-Za-z0-9_-]{20,}',
+        'lin_(?:api|oauth)_[A-Za-z0-9]{30,}|ntn_[A-Za-z0-9]{30,}|secret_[A-Za-z0-9]{40,}|AT(?:ATT|CTT)3[A-Za-z0-9_=-]{20,}|PMAK-[0-9a-f]{20,}-[0-9a-f]{20,}|NR(?:AK|II|AA|RA|BR)-[A-Za-z0-9_-]{20,}|sntry[a-z]_[A-Za-z0-9_+/=.-]{20,}|gl(?:sa|c)_[A-Za-z0-9_+/=]{30,}|hv[sbr]\\.[A-Za-z0-9_-]{20,}|dt0[a-z][0-9]{2}\\.[A-Za-z0-9]{20,}\\.[A-Za-z0-9]{20,}|pul-[0-9a-f]{40}|ops_eyJ[A-Za-z0-9+/=_-]{20,}|access-(?:sandbox|development|production)-[0-9a-f-]{20,}|FLWSECK(?:_TEST)?-[A-Za-z0-9-]{12,}|oauth:[a-z0-9]{30}',
+        'eyJ[A-Za-z0-9]{4,}\\.(?:eyJ[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_-]*(?:\\.[A-Za-z0-9_-]{4,}){1,3})',
+        '-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----(?:[^-]*(?:-[^-]+)*-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|(?:[ \\t\\r\\n]|\\\\[nr])+(?:[A-Za-z0-9+/]{20,}|\\[scrubbed\\])(?:[A-Za-z0-9+/= \\t\\r\\n\\\\]|\\[scrubbed\\])*)',
+      ].freeze
+      SECRET_ADDRESSES = [
+        '(hooks\\.slack\\.com(?:/|\\\\/|%(?:25)*2[Ff])(?:services|workflows|triggers)(?:/|\\\\/|%(?:25)*2[Ff]))(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){8,}',
+        '(discord(?:app)?\\.com/api/(?:v[0-9]{1,2}/)?webhooks/(?:[0-9]{5,20}|\\[scrubbed\\])/)[A-Za-z0-9_+-]{8,}',
+        '(webhook\\.office\\.com/webhookb2/)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){8,}',
+        '(hooks\\.zapier\\.com/hooks/(?:catch|standard)/|hook\\.[a-z0-9.]{2,12}\\.make\\.com/|maker\\.ifttt\\.com/[a-z/_0-9A-Z-]{1,80}/key/)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){8,}',
+        '(AccountKey=)(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){20,}',
+        '([Bb]earer(?:[ +]|%20))(?:[A-Za-z0-9_+/=~-]|[.@:][A-Za-z0-9]|%(?:25)*(?:2[BbFf]|3[AaDd]|40)|\\\\/|\\[scrubbed\\]){20,}',
+      ].freeze
+      TOKEN_RE = Regexp.new("(?a:#{SECRET_BEFORE.sub('^', '\A')}(?:#{SECRET_TOKENS.join('|')})#{SECRET_AFTER})").freeze
+      ADDRESS_RE = Regexp.new("(?a:#{SECRET_ADDRESSES.join('|')})").freeze
+      ADDRESS_HINTS = [".com", "AccountKey=", "earer"].freeze
+      KEEP_BEFORE = "\\1#{SCRUBBED}"
+      KEEP_ADDRESS = "#{SECRET_ADDRESSES.each_index.map { |i| "\\#{i + 1}" }.join}#{SCRUBBED}"
 
       # Key-name denylist (REA-474): see errors-js/scrub.ts's module
       # doc for the full rationale. Matched against whole camelCase/
@@ -113,6 +157,8 @@ module Realuptime
       # The pattern rules over one string, in the shared order. Pure.
       def scrub_string(value)
         out = value.gsub(URL_CREDS_RE) { "#{Regexp.last_match(1)}://#{SCRUBBED}@" }
+        out = out.gsub(TOKEN_RE, KEEP_BEFORE)
+        out = out.gsub(ADDRESS_RE, KEEP_ADDRESS) if ADDRESS_HINTS.any? { |hint| out.include?(hint) }
         out = out.gsub(JWT_RE, SCRUBBED)
         out = out.gsub(PREFIXED_KEY_RE, SCRUBBED)
         out = out.gsub(AWS_KEY_RE, SCRUBBED)

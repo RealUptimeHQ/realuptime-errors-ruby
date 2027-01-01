@@ -13,9 +13,9 @@ module Realuptime
     #
     # Also reports an exception a downstream framework swallowed into
     # env["rack.exception"] / env["action_dispatch.exception"] (Rails's
-    # ShowExceptions sets the latter when it renders its own error page),
-    # so a Rails 500 that never propagates still gets captured. The same
-    # exception object is reported once, not twice.
+    # ShowExceptions sets the latter when it renders its own error page) /
+    # env["sinatra.error"], so a 500 that never propagates still gets
+    # captured. The same exception object is reported once, not twice.
     #
     # Every request gets its own user, tags, context and breadcrumbs, until
     # its response is read.
@@ -89,7 +89,7 @@ module Realuptime
 
       def call_and_report(env)
         response = @app.call(env)
-        swallowed = env["action_dispatch.exception"] || env["rack.exception"]
+        swallowed = swallowed_exception(env) || sinatra_error(env, response)
         report(swallowed, env) if swallowed.is_a?(Exception)
         response
       rescue Exception => e # rubocop:disable Lint/RescueException
@@ -97,8 +97,17 @@ module Realuptime
         raise
       end
 
+      def swallowed_exception(env)
+        env["action_dispatch.exception"] || env["rack.exception"]
+      end
+
+      # Sinatra also leaves its 404 there, and what the app answers itself.
+      def sinatra_error(env, response)
+        env["sinatra.error"] if response.is_a?(Array) && response[0].to_i >= 500
+      end
+
       def report(exc, env)
-        return if already_reported?(exc)
+        return if Realuptime::Errors.asked_to_stop?(exc) || already_reported?(exc)
 
         Realuptime::Errors.capture_exception(exc, request: RackMiddleware.request_context(env))
       rescue StandardError

@@ -107,4 +107,47 @@ class RailsIntegrationTest < Minitest::Test
     assert_equal "production", options[:environment]
     assert_equal false, options[:send_device_info]
   end
+
+  Request = Struct.new(:env)
+
+  def test_middleware_reports_what_rails_shows_on_its_development_page
+    setup_sdk
+    error = ZeroDivisionError.new("divided by 0")
+    app = lambda do |env|
+      Realuptime::Errors::Rails.note_detailed_page(Request.new(env), error)
+      [500, {}, ["the detailed page"]]
+    end
+    Realuptime::Errors::Rails::RailsMiddleware.new(app).call({ "action_dispatch.show_detailed_exceptions" => true })
+    Realuptime::Errors::Rails::RailsMiddleware.new(app).call({})
+    assert_equal ["ZeroDivisionError"], (@server.events.map { |event| event["exceptionType"] })
+  end
+
+  # Stands in for Rails, which looks a status up by the class of the exception.
+  class FakeWrapper
+    def initialize(_cleaner, exc)
+      @exc = exc
+    end
+
+    def status_code
+      { "KeyError" => 404, "IndexError" => 400 }.fetch(@exc.class.name, 500)
+    end
+  end
+
+  def test_middleware_reports_nothing_that_rails_answers_below_500
+    setup_sdk
+    Object.const_set(:ActionDispatch, Module.new.tap { |mod| mod.const_set(:ExceptionWrapper, FakeWrapper) })
+    [KeyError, IndexError, ArgumentError].each do |type|
+      app = ->(_env) { raise type, "x" }
+      assert_raises(type) { Realuptime::Errors::Rails::RailsMiddleware.new(app).call({}) }
+    end
+    assert_equal ["ArgumentError"], (@server.events.map { |event| event["exceptionType"] })
+  ensure
+    Object.send(:remove_const, :ActionDispatch)
+  end
+
+  def test_a_job_that_is_asked_to_stop_is_not_an_error
+    setup_sdk
+    assert_raises(Interrupt) { Realuptime::Errors::Rails.perform_reporting(ChargeJob.new) { raise Interrupt } }
+    assert_empty @server.calls
+  end
 end

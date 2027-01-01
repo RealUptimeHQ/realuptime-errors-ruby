@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "test_helper"
+require "digest"
 
 # Drives the SHARED scrub vectors through the Ruby SDK. The vectors file is
 # the single source of truth for scrub semantics across the JS SDK, the
@@ -53,6 +54,59 @@ class ScrubVectorsTest < Minitest::Test
 
   def test_scrub_string_is_exposed_for_direct_use
     assert_equal "card [scrubbed] ok", Realuptime::Errors::Scrub.scrub_string("card 4242424242424242 ok")
+  end
+end
+
+# The secrets known by their shape, shared with every SDK.
+class ScrubSecretFormatsTest < Minitest::Test
+  FORMATS = JSON.parse(File.read(ScrubVectorsTest::VECTORS_PATH))["secretFormats"]
+  Scrub = Realuptime::Errors::Scrub
+
+  def each_value
+    %w[tokens addresses].each do |kind|
+      FORMATS[kind].each { |entry| entry["values"].each { |head, tail| yield entry["name"], head, tail } }
+    end
+  end
+
+  def test_carries_exactly_the_shared_patterns
+    assert_equal FORMATS["before"], Scrub::SECRET_BEFORE
+    assert_equal FORMATS["after"], Scrub::SECRET_AFTER
+    { "tokens" => Scrub::SECRET_TOKENS, "addresses" => Scrub::SECRET_ADDRESSES }.each do |kind, patterns|
+      assert_equal(FORMATS[kind].map { |entry| entry["pattern"] }, patterns)
+    end
+  end
+
+  def test_hides_every_value_in_every_frame
+    results = []
+    each_value do |name, head, tail|
+      FORMATS["frames"].each do |frame|
+        out = Scrub.scrub_string(frame.split("{}", -1).join(head + tail))
+        left = (0..tail.length - 8).map { |i| tail[i, 8] }.select { |piece| out.include?(piece) }
+        assert_empty left, "#{name} in #{frame}"
+        assert_equal out, Scrub.scrub_string(out)
+        results << out
+      end
+    end
+    assert_equal FORMATS["digest"], Digest::SHA256.hexdigest(results.join("\n"))
+  end
+
+  def test_hides_one_in_every_field_of_an_event
+    template = JSON.generate(ScrubVectorsTest::BASE.merge(FORMATS["event"]))
+    event = JSON.parse(template.split("{}", -1).join(FORMATS["tokens"][0]["values"][0].join))
+    assert_equal JSON.parse(template.split("{}", -1).join("[scrubbed]")), Scrub.scrub_event(event)
+  end
+
+  def test_leaves_ordinary_text_alone
+    FORMATS["stays"].each { |text| assert_equal text, Scrub.scrub_string(text) }
+  end
+
+  def test_stays_fast_on_a_long_text_made_of_beginnings
+    each_value do |name, head, tail|
+      hostile = ((head + tail[0, 6]) * 400)[0, 4000]
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      Scrub.scrub_string(hostile)
+      assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - started, :<, 0.25, name
+    end
   end
 end
 

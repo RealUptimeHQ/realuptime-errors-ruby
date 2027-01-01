@@ -40,7 +40,10 @@ Realuptime::Errors.capture_exception(some_error)
 Rails: `gem "realuptime-errors", require: "realuptime/errors/rails"`,
 then set `Rails.application.config.realuptime_errors.dsn` (or
 `ENV["REALUPTIME_ERRORS_DSN"]`); the Railtie installs the Rack middleware
-and the ActiveJob hook.
+and the ActiveJob hook. Errors from your own machine arrive too, with the
+environment `development`; to report none from there, set the DSN in production
+only. What Rails answers with a status below 500, such as an unknown address,
+is not reported.
 Rack: `use Realuptime::Errors::RackMiddleware`
 Sidekiq: `require "realuptime/errors/sidekiq"; Realuptime::Errors::Sidekiq.install`
 
@@ -68,19 +71,22 @@ Sidekiq: `require "realuptime/errors/sidekiq"; Realuptime::Errors::Sidekiq.insta
   allow-list scan; the gemspec declares zero runtime dependencies.
 - **Background delivery** on one thread per process (re-spawned after a
   fork), exponential backoff 5s to 300s, over-quota pause until the window
-  resets, revoked key disables for the process. `Realuptime::Errors.flush`
-  is synchronous and runs at exit.
+  resets, revoked key disables for the process. A request never waits for a
+  report, except in AWS Lambda, for at most 3 seconds. The end of a program
+  waits for the last ones, for at most 3 seconds, also when it ends with
+  `exit!`, as a Resque job's process does. A forked process never sends what its
+  parent captured.
 
 ## API
 
 | Method | Notes |
 | --- | --- |
-| `init(dsn:, release: nil, environment: nil, allow_fields: nil, capture_unhandled: true, send_device_info: true, background: true)` | Installs an `at_exit` reporter unless `capture_unhandled: false`. Safe to call twice; a missing DSN logs once and stays inert. |
+| `init(dsn:, release: nil, environment: nil, allow_fields: nil, capture_unhandled: true, send_device_info: true, background: true)` | Installs an `at_exit` reporter unless `capture_unhandled: false`. A signal that stops the program, such as SIGTERM or Ctrl-C, is not reported. An exception that `capture_exception` already reported is not reported again, also not when it ends up wrapped in another. A `raise` written in the `rescue` itself, or in a block there, counts as wrapping. An error from a method the `rescue` calls gets its own report, and so does every `NameError`, `NoMethodError`, `FrozenError`, `TypeError`, `LocalJumpError` and `NoMatchingPatternError`, also one you raise. An exception that ends another thread is reported only when a `join` or `value` raises it in the main thread and nobody rescues it there. Safe to call twice; a missing DSN logs once and stays inert. |
 | `capture_exception(exc, request: nil, fingerprint: nil, release: nil, environment: nil, user: nil, tags: nil, context: nil)` | Reports an exception. |
 | `capture_message(message, ...)` | Reports a plain message. |
 | `set_user(id:, email:, username:)` / `set_tag(k, v)` / `set_tags(h)` / `set_context(k, v)` | Sticky identity, tags and context for the current request, job, thread or fiber. Tags and context set at startup apply everywhere. |
 | `add_breadcrumb(message, category: nil, data: nil)` | Bounded trail (last 20), rides the next event. |
-| `flush` | Delivers anything buffered, synchronously. |
+| `flush` | Returns when everything buffered is sent, or after 10 seconds. |
 | `RackMiddleware` / `Rails::RailsMiddleware` / `Sidekiq::ServerMiddleware` | Capture unhandled exceptions with minimal request or job context, then re-raise. |
 
 ## Tests
@@ -91,7 +97,7 @@ ruby -Ilib -Itest -e 'Dir["test/*_test.rb"].each { |f| require "./#{f}" }'
 
 ## Version
 
-This mirror tracks SDK_VERSION `0.1.5` in `lib/realuptime/errors/version.rb`,
+This mirror tracks SDK_VERSION `0.1.6` in `lib/realuptime/errors/version.rb`,
 the string every event actually carries on the wire.
 
 ## License
